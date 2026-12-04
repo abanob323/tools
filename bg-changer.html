@@ -61,6 +61,12 @@ button:disabled{opacity:.5}
     <label>مسافة % <input id="pad" type="number" value="10" min="0" max="40"></label>
     <label>الظل <select id="shadow"><option value="1">شغال</option><option value="0">بدون</option></select></label>
     <label>الصيغة <select id="fmt"><option value="jpeg">JPG</option><option value="webp">WebP</option><option value="png">PNG</option></select></label>
+    <label>تكبير الجودة
+      <select id="enh"><option value="0">بدون</option><option value="1">ذكي 2x (أبطأ)</option></select>
+    </label>
+    <label>الألوان
+      <select id="clr"><option value="1">أحلى شوية (تباين + ألوان)</option><option value="0">زي الأصل</option></select>
+    </label>
   </div>
 </div>
 
@@ -92,7 +98,7 @@ button:disabled{opacity:.5}
 </div>
 
 <script type="module">
-import { SamModel, AutoProcessor, RawImage, Tensor } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2/+esm";
+import { SamModel, AutoProcessor, RawImage, Tensor, pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2/+esm";
 
 const $ = id => document.getElementById(id);
 let files=[], idx=-1, model, processor, loadedId='', cur=null, results=[], mode=1, busy=false, drag=null;
@@ -180,13 +186,15 @@ async function startSeg(r){
     const x0=Math.max(0,Math.round(r.x-pad)), y0=Math.max(0,Math.round(r.y-pad));
     const x1=Math.min(cur.full.width,Math.round(r.x+r.w+pad)), y1=Math.min(cur.full.height,Math.round(r.y+r.h+pad));
     const cw=x1-x0, ch=y1-y0, k=Math.min(3, 1024/Math.max(cw,ch));
+    const sc0=document.createElement('canvas'); sc0.width=cw; sc0.height=ch;
+    sc0.getContext('2d').drawImage(cur.full,x0,y0,cw,ch,0,0,cw,ch);
     const c=document.createElement('canvas'); c.width=Math.round(cw*k); c.height=Math.round(ch*k);
     const cg=c.getContext('2d'); cg.imageSmoothingQuality='high'; cg.drawImage(cur.full,x0,y0,cw,ch,0,0,c.width,c.height);
     const blob=await new Promise(res=>c.toBlob(res,'image/jpeg',0.95));
     const raw=await RawImage.read(URL.createObjectURL(blob));
     cur.processed=await processor(raw);
     cur.emb=await model.get_image_embeddings(cur.processed);
-    cur.c=c; cur.points=[]; cur.mask=null; cur.phase='seg';
+    cur.c=c; cur.src=sc0; cur.points=[]; cur.mask=null; cur.phase='seg';
     V.width=c.width; V.height=c.height; draw();
     $('rowSeg').hidden=false;
     st('2) اضغط على القطعة (مرة كفاية غالباً). ➖ لشيل أي جزء زيادة.');
@@ -280,6 +288,19 @@ async function compose(src){
   return new Promise(res=>c.toBlob(res,'image/'+f,0.92));
 }
 
+let sr=null;
+async function upscale(canvas){
+  if(!sr){ st('جاري تحميل نموذج تحسين الجودة (أول مرة بس)…'); sr=await pipeline('image-to-image','Xenova/swin2SR-lightweight-x2-700'); }
+  st('جاري تحسين الجودة… (ممكن ياخد وقت)');
+  const url=URL.createObjectURL(await new Promise(r=>canvas.toBlob(r,'image/png')));
+  const out=await sr(url);
+  const w=out.width,h=out.height,ch=out.channels,d=out.data;
+  const c=document.createElement('canvas'); c.width=w; c.height=h;
+  const g=c.getContext('2d'), id=g.createImageData(w,h);
+  for(let i=0;i<w*h;i++){ id.data[i*4]=d[i*ch]; id.data[i*4+1]=d[i*ch+1]; id.data[i*4+2]=d[i*ch+2]; id.data[i*4+3]=255; }
+  g.putImageData(id,0,0); return c;
+}
+
 async function approve(){
   if(busy) return;
   if(!cur||!cur.mask){ st('اضغط على القطعة الأول.'); return; }
@@ -290,8 +311,15 @@ async function approve(){
     const mg=mc.getContext('2d'), mi=mg.createImageData(W,H);
     for(let i=0;i<d.length;i++) mi.data[i*4+3]=d[i]?255:0;
     mg.putImageData(mi,0,0);
+    let base=cur.c;
+    if($('enh').value==='1'){
+      if(Math.max(cur.src.width,cur.src.height)>700) st('الصورة كبيرة كفاية، كملت من غير تكبير ذكي.');
+      else { try{ base=await upscale(cur.src); }catch(e){ console.error(e); st('تعذر التكبير الذكي، كملت بالعادي.'); } }
+    }
     const oc=document.createElement('canvas'); oc.width=W; oc.height=H;
-    const og=oc.getContext('2d'); og.drawImage(cur.c,0,0);
+    const og=oc.getContext('2d'); og.imageSmoothingQuality='high';
+    og.filter=$('clr').value==='1'?'contrast(1.06) saturate(1.1)':'none';
+    og.drawImage(base,0,0,W,H);
     og.globalCompositeOperation='destination-in'; og.filter='blur(1.5px)'; og.drawImage(mc,0,0);
     const blob=await compose(oc), url=URL.createObjectURL(blob);
     const name=files[idx].name.replace(/\.[^.]+$/,'')+'-pro.'+ext();
