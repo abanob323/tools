@@ -21,7 +21,7 @@ button{background:var(--pri);color:#fff;border:0;border-radius:10px;padding:10px
 button.sec{background:transparent;color:var(--pri);border:1px solid var(--pri)}
 button.on{outline:3px solid var(--pri);outline-offset:2px}
 button:disabled{opacity:.5}
-#view{width:100%;height:auto;border-radius:10px;display:block;touch-action:manipulation;background:#8883}
+#view{width:100%;height:auto;border-radius:10px;display:block;touch-action:none;background:#8883}
 #st{font-size:13px;color:var(--mut);margin:8px 0}
 #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
 .item{background:var(--card);border:1px solid var(--bd);border-radius:10px;overflow:hidden}
@@ -40,6 +40,12 @@ button:disabled{opacity:.5}
     <button id="zip" class="sec" disabled>تحميل الكل ZIP</button>
   </div>
   <div class="row" style="margin-top:10px">
+    <label>دقة القص
+      <select id="mdl">
+        <option value="Xenova/slimsam-77-uniform">خفيف (سريع)</option>
+        <option value="Xenova/sam-vit-base">دقيق (تقيل ~350MB، الأفضل للكمبيوتر)</option>
+      </select>
+    </label>
     <label>الخلفية
       <select id="bgType">
         <option value="white">أبيض</option>
@@ -62,17 +68,23 @@ button:disabled{opacity:.5}
   <b id="title"></b>
   <div id="st">…</div>
   <canvas id="view"></canvas>
-  <div class="row" style="margin-top:10px">
-    <button id="mAdd" class="on">➕ ده المنتج</button>
-    <button id="mSub" class="sec">➖ شيل ده</button>
-    <label style="flex-direction:row;align-items:center">حجم القص
-      <select id="msz"><option value="auto">تلقائي</option><option value="0">صغير</option><option value="1">وسط</option><option value="2">كبير</option></select>
-    </label>
+  <div class="row" style="margin-top:10px" id="rowCrop">
+    <button id="all" class="sec">الصورة كلها (من غير تحديد مربع)</button>
+    <button id="skip1" class="sec">⏭ تخطي</button>
   </div>
-  <div class="row" style="margin-top:10px">
-    <button id="reset" class="sec">مسح النقاط</button>
-    <button id="ok">✅ اعتمد وكمّل</button>
-    <button id="skip" class="sec">⏭ تخطي</button>
+  <div id="rowSeg" hidden>
+    <div class="row" style="margin-top:10px">
+      <button id="mAdd" class="on">➕ ده المنتج</button>
+      <button id="mSub" class="sec">➖ شيل ده</button>
+      <label style="flex-direction:row;align-items:center">حجم القص
+        <select id="msz"><option value="auto">تلقائي</option><option value="0">صغير</option><option value="1">وسط</option><option value="2">كبير</option></select>
+      </label>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button id="reset" class="sec">↩︎ رجوع للتحديد</button>
+      <button id="ok">✅ اعتمد وكمّل</button>
+      <button id="skip" class="sec">⏭ تخطي</button>
+    </div>
   </div>
 </div>
 
@@ -83,151 +95,218 @@ button:disabled{opacity:.5}
 import { SamModel, AutoProcessor, RawImage, Tensor } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2/+esm";
 
 const $ = id => document.getElementById(id);
-const ID = 'Xenova/slimsam-77-uniform';
-let files = [], idx = -1, model, processor, cur = null, results = [], mode = 1, busy = false;
+let files=[], idx=-1, model, processor, loadedId='', cur=null, results=[], mode=1, busy=false, drag=null;
 const st = t => $('st').textContent = t;
 const ext = () => ({jpeg:'jpg',png:'png',webp:'webp'})[$('bgType').value==='transparent'?'png':$('fmt').value];
 
 $('pick').onclick = () => $('file').click();
-$('file').onchange = e => { files = [...e.target.files].filter(f=>f.type.startsWith('image/')); results=[]; $('grid').innerHTML=''; $('zip').disabled=true; if(files.length) show(0); };
+$('file').onchange = e => { files=[...e.target.files].filter(f=>f.type.startsWith('image/')); results=[]; $('grid').innerHTML=''; $('zip').disabled=true; if(files.length) show(0); };
 $('mAdd').onclick = () => { mode=1; $('mAdd').className='on'; $('mSub').className='sec'; };
 $('mSub').onclick = () => { mode=0; $('mSub').className='on'; $('mAdd').className='sec'; };
-$('reset').onclick = () => { if(!cur) return; cur.points=[]; cur.mask=null; draw(); st('اضغط على القطعة اللي عايزها.'); };
-$('skip').onclick = () => { if(!busy) show(idx+1); };
+$('skip').onclick = $('skip1').onclick = () => { if(!busy) show(idx+1); };
 $('ok').onclick = approve;
-$('msz').onchange = () => cur && cur.points.length && runMask();
-$('view').addEventListener('click', e => {
-  if(!cur || busy) return;
-  const r = $('view').getBoundingClientRect();
-  cur.points.push({fx:(e.clientX-r.left)/r.width, fy:(e.clientY-r.top)/r.height, pos:mode});
-  runMask();
+$('all').onclick = () => { if(cur && !busy) startSeg({x:0,y:0,w:cur.full.width,h:cur.full.height}); };
+$('reset').onclick = () => { if(cur && !busy) backToCrop(); };
+$('msz').onchange = () => cur && cur.points && cur.points.length && runMask();
+$('mdl').onchange = () => { model=null; processor=null; };
+
+// ---- pointer handling: draw box (crop phase) or tap point (seg phase)
+const V = $('view');
+const pos = e => { const r=V.getBoundingClientRect(); return {x:(e.clientX-r.left)/r.width*V.width, y:(e.clientY-r.top)/r.height*V.height, fx:(e.clientX-r.left)/r.width, fy:(e.clientY-r.top)/r.height}; };
+V.addEventListener('pointerdown', e => {
+  if(!cur||busy) return;
+  if(cur.phase==='crop'){ drag={a:pos(e),b:pos(e)}; V.setPointerCapture(e.pointerId); }
+});
+V.addEventListener('pointermove', e => { if(drag){ drag.b=pos(e); drawCrop(); } });
+V.addEventListener('pointerup', e => {
+  if(!cur||busy) return;
+  if(cur.phase==='crop' && drag){
+    drag.b=pos(e); const d=drag; drag=null;
+    const x=Math.min(d.a.x,d.b.x), y=Math.min(d.a.y,d.b.y), w=Math.abs(d.a.x-d.b.x), h=Math.abs(d.a.y-d.b.y);
+    if(w<V.width*.05 || h<V.height*.05){ drawCrop(); st('المربع صغير. اسحب مربع أكبر حوالين القطعة.'); return; }
+    startSeg({x,y,w,h});
+  } else if(cur.phase==='seg'){
+    const p=pos(e); cur.points.push({fx:p.fx,fy:p.fy,pos:mode}); runMask();
+  }
 });
 
 async function ensureModel(){
-  if(model) return;
+  const id=$('mdl').value;
+  if(model && loadedId===id) return;
   st('جاري تحميل نموذج القص (أول مرة بس، ممكن ياخد دقيقة)…');
-  model = await SamModel.from_pretrained(ID);
-  processor = await AutoProcessor.from_pretrained(ID);
+  model = await SamModel.from_pretrained(id);
+  processor = await AutoProcessor.from_pretrained(id);
+  loadedId = id;
 }
 
 async function prep(file){
-  const bmp = await createImageBitmap(file, {imageOrientation:'from-image'});
-  const k = Math.min(1, 1600/Math.max(bmp.width,bmp.height));
-  const c = document.createElement('canvas');
-  c.width = Math.round(bmp.width*k); c.height = Math.round(bmp.height*k);
+  const bmp = await createImageBitmap(file,{imageOrientation:'from-image'});
+  const k = Math.min(1, 2000/Math.max(bmp.width,bmp.height));
+  const c = document.createElement('canvas'); c.width=Math.round(bmp.width*k); c.height=Math.round(bmp.height*k);
   c.getContext('2d').drawImage(bmp,0,0,c.width,c.height);
   return c;
 }
 
 async function show(i){
-  idx = i; cur = null;
-  if(i >= files.length){ $('stage').hidden = true; if(results.length) $('zip').disabled=false; return; }
-  $('stage').hidden = false; $('title').textContent = `صورة ${i+1} من ${files.length}`;
-  busy = true;
+  idx=i; cur=null;
+  if(i>=files.length){ $('stage').hidden=true; if(results.length) $('zip').disabled=false; return; }
+  $('stage').hidden=false; $('title').textContent=`صورة ${i+1} من ${files.length}`;
+  busy=true; st('جاري تجهيز الصورة…');
+  try{ cur={full:await prep(files[i])}; backToCrop(); }
+  catch(e){ console.error(e); st('❌ '+String(e&&e.message||e).slice(0,120)); }
+  busy=false;
+}
+
+function backToCrop(){
+  cur.phase='crop'; cur.points=null; cur.mask=null; cur.c=null;
+  $('rowCrop').hidden=false; $('rowSeg').hidden=true;
+  V.width=cur.full.width; V.height=cur.full.height; drawCrop();
+  st('1) اسحب بصباعك مربع حوالين القطعة اللي عايزها (كل ما كان أضيق، القص أدق).');
+}
+function drawCrop(){
+  const g=V.getContext('2d'); g.drawImage(cur.full,0,0);
+  if(drag){
+    const x=Math.min(drag.a.x,drag.b.x), y=Math.min(drag.a.y,drag.b.y), w=Math.abs(drag.a.x-drag.b.x), h=Math.abs(drag.a.y-drag.b.y);
+    g.lineWidth=Math.max(3,V.width/200); g.strokeStyle='#0a7cff'; g.setLineDash([12,8]); g.strokeRect(x,y,w,h); g.setLineDash([]);
+  }
+}
+
+async function startSeg(r){
+  busy=true; $('rowCrop').hidden=true;
   try{
     await ensureModel();
-    st('جاري تحليل الصورة…');
-    const c = await prep(files[i]);
-    const blob = await new Promise(r => c.toBlob(r,'image/jpeg',0.95));
-    const raw = await RawImage.read(URL.createObjectURL(blob));
-    const processed = await processor(raw);
-    const emb = await model.get_image_embeddings(processed);
-    cur = {c, processed, emb, points:[], mask:null};
-    const v = $('view'); v.width = c.width; v.height = c.height; draw();
-    st('اضغط على القطعة اللي عايزها (مرة كفاية غالباً).');
-  }catch(e){ console.error(e); st('❌ '+String(e&&e.message||e).slice(0,120)); }
-  busy = false;
+    st('جاري تحليل القطعة…');
+    const pad=Math.round(Math.max(r.w,r.h)*.06);
+    const x0=Math.max(0,Math.round(r.x-pad)), y0=Math.max(0,Math.round(r.y-pad));
+    const x1=Math.min(cur.full.width,Math.round(r.x+r.w+pad)), y1=Math.min(cur.full.height,Math.round(r.y+r.h+pad));
+    const cw=x1-x0, ch=y1-y0, k=Math.min(3, 1024/Math.max(cw,ch));
+    const c=document.createElement('canvas'); c.width=Math.round(cw*k); c.height=Math.round(ch*k);
+    const cg=c.getContext('2d'); cg.imageSmoothingQuality='high'; cg.drawImage(cur.full,x0,y0,cw,ch,0,0,c.width,c.height);
+    const blob=await new Promise(res=>c.toBlob(res,'image/jpeg',0.95));
+    const raw=await RawImage.read(URL.createObjectURL(blob));
+    cur.processed=await processor(raw);
+    cur.emb=await model.get_image_embeddings(cur.processed);
+    cur.c=c; cur.points=[]; cur.mask=null; cur.phase='seg';
+    V.width=c.width; V.height=c.height; draw();
+    $('rowSeg').hidden=false;
+    st('2) اضغط على القطعة (مرة كفاية غالباً). ➖ لشيل أي جزء زيادة.');
+  }catch(e){ console.error(e); st('❌ '+String(e&&e.message||e).slice(0,120)); $('rowCrop').hidden=false; }
+  busy=false;
 }
 
 async function runMask(){
-  busy = true; st('جاري القص…');
+  busy=true; st('جاري القص…');
   try{
-    const [rh,rw] = cur.processed.reshaped_input_sizes[0];
-    const pts = cur.points.map(p=>[p.fx*rw, p.fy*rh]);
-    const labels = cur.points.map(p=>BigInt(p.pos));
-    const input_points = new Tensor('float32', pts.flat(), [1,1,pts.length,2]);
-    const input_labels = new Tensor('int64', labels, [1,1,labels.length]);
-    const out = await model({...cur.emb, input_points, input_labels});
-    const masks = await processor.post_process_masks(out.pred_masks, cur.processed.original_sizes, cur.processed.reshaped_input_sizes);
-    const m = masks[0], [H,W] = m.dims.slice(-2);
-    const sc = out.iou_scores.data; let best = 0;
-    for(let i=1;i<3;i++) if(sc[i]>sc[best]) best=i;
-    const sel = $('msz').value; const k = sel==='auto' ? best : +sel;
-    cur.mask = {d: m.data.slice(k*H*W, (k+1)*H*W), W, H};
-    draw(); st('لو القص مظبوط دوس ✅. لو فيه زيادة اضغط ➖ على الزيادة، أو غيّر "حجم القص".');
+    const [rh,rw]=cur.processed.reshaped_input_sizes[0];
+    const pts=cur.points.map(p=>[p.fx*rw,p.fy*rh]);
+    const labels=cur.points.map(p=>BigInt(p.pos));
+    const out=await model({...cur.emb,
+      input_points:new Tensor('float32',pts.flat(),[1,1,pts.length,2]),
+      input_labels:new Tensor('int64',labels,[1,1,labels.length])});
+    const masks=await processor.post_process_masks(out.pred_masks,cur.processed.original_sizes,cur.processed.reshaped_input_sizes);
+    const m=masks[0], [H,W]=m.dims.slice(-2);
+    const sc=out.iou_scores.data; let best=0; for(let i=1;i<3;i++) if(sc[i]>sc[best]) best=i;
+    const sel=$('msz').value, k=sel==='auto'?best:+sel;
+    cur.mask={d:clean(m.data.slice(k*H*W,(k+1)*H*W),W,H,cur.points),W,H};
+    draw(); st('لو القص مظبوط دوس ✅. لو فيه زيادة اضغط ➖ عليها، أو غيّر "حجم القص".');
   }catch(e){ console.error(e); st('❌ '+String(e&&e.message||e).slice(0,120)); }
-  busy = false;
+  busy=false;
+}
+
+// keep only the blob(s) touching a "+" tap, and fill small holes
+function clean(d,W,H,pts){
+  const keep=new Uint8Array(W*H), stack=[];
+  const flood=(seed,test,mark)=>{ let n=0; stack.push(seed); mark[seed]=1;
+    while(stack.length){ const i=stack.pop(); n++; const x=i%W, y=(i/W)|0;
+      if(x>0){const j=i-1; if(test(j)&&!mark[j]){mark[j]=1;stack.push(j);}}
+      if(x<W-1){const j=i+1; if(test(j)&&!mark[j]){mark[j]=1;stack.push(j);}}
+      if(y>0){const j=i-W; if(test(j)&&!mark[j]){mark[j]=1;stack.push(j);}}
+      if(y<H-1){const j=i+W; if(test(j)&&!mark[j]){mark[j]=1;stack.push(j);}} }
+    return n; };
+  let seeded=false;
+  pts.filter(p=>p.pos).forEach(p=>{ const x=Math.min(W-1,Math.max(0,Math.round(p.fx*W))), y=Math.min(H-1,Math.max(0,Math.round(p.fy*H))), i=y*W+x;
+    if(d[i]&&!keep[i]){ flood(i,j=>d[j],keep); seeded=true; } });
+  if(!seeded) return d;
+  // holes: zero areas not connected to the border and smaller than 0.4% of the image
+  const seen=new Uint8Array(W*H), out=new Uint8Array(keep);
+  for(let i=0;i<W*H;i++){
+    if(keep[i]||seen[i]) continue;
+    const region=[]; let border=false;
+    const mark=seen, before=stack.length; stack.push(i); mark[i]=1;
+    while(stack.length>before){ const k=stack.pop(); region.push(k); const x=k%W,y=(k/W)|0;
+      if(x===0||y===0||x===W-1||y===H-1) border=true;
+      for(const j of [x>0?k-1:-1,x<W-1?k+1:-1,y>0?k-W:-1,y<H-1?k+W:-1]) if(j>=0&&!keep[j]&&!mark[j]){mark[j]=1;stack.push(j);} }
+    if(!border && region.length<W*H*.004) for(const k of region) out[k]=1;
+  }
+  return out;
 }
 
 function draw(){
-  const v = $('view'), g = v.getContext('2d');
-  g.drawImage(cur.c,0,0);
+  const g=V.getContext('2d'); g.drawImage(cur.c,0,0);
   if(cur.mask){
-    const {d,W,H} = cur.mask, o = g.getImageData(0,0,W,H), p = o.data;
-    for(let i=0;i<d.length;i++) if(!d[i]){ const j=i*4; p[j]*=.35; p[j+1]*=.35; p[j+2]*=.35; }
+    const {d,W,H}=cur.mask, o=g.getImageData(0,0,W,H), p=o.data;
+    for(let i=0;i<d.length;i++) if(!d[i]){ const j=i*4; p[j]*=.3; p[j+1]*=.3; p[j+2]*=.3; }
     g.putImageData(o,0,0);
   }
-  const r = Math.max(6, v.width/90);
-  cur.points.forEach(p=>{ g.beginPath(); g.arc(p.fx*v.width, p.fy*v.height, r, 0, 7); g.fillStyle=p.pos?'#16c60c':'#ff3b30'; g.fill(); g.lineWidth=r/3; g.strokeStyle='#fff'; g.stroke(); });
+  const r=Math.max(6,V.width/70);
+  cur.points.forEach(p=>{ g.beginPath(); g.arc(p.fx*V.width,p.fy*V.height,r,0,7); g.fillStyle=p.pos?'#16c60c':'#ff3b30'; g.fill(); g.lineWidth=r/3; g.strokeStyle='#fff'; g.stroke(); });
 }
 
 function bbox(c){
-  const x = c.getContext('2d',{willReadFrequently:true}), d = x.getImageData(0,0,c.width,c.height).data;
+  const d=c.getContext('2d',{willReadFrequently:true}).getImageData(0,0,c.width,c.height).data;
   let x0=c.width,y0=c.height,x1=0,y1=0;
-  for(let y=0;y<c.height;y++) for(let xx=0;xx<c.width;xx++) if(d[(y*c.width+xx)*4+3]>20){ if(xx<x0)x0=xx; if(xx>x1)x1=xx; if(y<y0)y0=y; if(y>y1)y1=y; }
+  for(let y=0;y<c.height;y++) for(let x=0;x<c.width;x++) if(d[(y*c.width+x)*4+3]>20){ if(x<x0)x0=x; if(x>x1)x1=x; if(y<y0)y0=y; if(y>y1)y1=y; }
   if(x1<=x0||y1<=y0) return {x:0,y:0,w:c.width,h:c.height};
   return {x:x0,y:y0,w:x1-x0+1,h:y1-y0+1};
 }
 
 async function compose(src){
   const S=+$('size').value, P=+$('pad').value/100, type=$('bgType').value, shadow=$('shadow').value==='1';
-  const b = bbox(src), c = document.createElement('canvas'); c.width=c.height=S;
-  const g = c.getContext('2d');
+  const b=bbox(src), c=document.createElement('canvas'); c.width=c.height=S;
+  const g=c.getContext('2d'); g.imageSmoothingQuality='high';
   if(type==='white'){ g.fillStyle='#fff'; g.fillRect(0,0,S,S); }
   else if(type==='gray'){ g.fillStyle='#f1f2f4'; g.fillRect(0,0,S,S); }
   else if(type==='color'){ g.fillStyle=$('custom').value; g.fillRect(0,0,S,S); }
   else if(type==='dark'){ const r=g.createRadialGradient(S/2,S*.45,S*.05,S/2,S/2,S*.75); r.addColorStop(0,'#3a3d44'); r.addColorStop(1,'#0e0f12'); g.fillStyle=r; g.fillRect(0,0,S,S); }
   else if(type==='studio'){ const r=g.createRadialGradient(S/2,S*.4,S*.05,S/2,S/2,S*.8); r.addColorStop(0,'#fff'); r.addColorStop(1,'#d9dde3'); g.fillStyle=r; g.fillRect(0,0,S,S); }
-  const box = S*(1-2*P), sc = Math.min(box/b.w, box/b.h), w=b.w*sc, h=b.h*sc;
-  const x=(S-w)/2, y=(S-h)/2 - (shadow?S*.015:0);
+  const box=S*(1-2*P), sc=Math.min(box/b.w,box/b.h), w=b.w*sc, h=b.h*sc, x=(S-w)/2, y=(S-h)/2-(shadow?S*.015:0);
   if(shadow){
-    g.save(); g.filter=`blur(${S*.018}px)`; g.fillStyle = type==='dark'?'rgba(0,0,0,.6)':'rgba(0,0,0,.28)';
-    g.beginPath(); g.ellipse(S/2, y+h+S*.008, w*.38, S*.018, 0, 0, Math.PI*2); g.fill(); g.restore();
+    g.save(); g.filter=`blur(${S*.018}px)`; g.fillStyle=type==='dark'?'rgba(0,0,0,.6)':'rgba(0,0,0,.28)';
+    g.beginPath(); g.ellipse(S/2,y+h+S*.008,w*.38,S*.018,0,0,Math.PI*2); g.fill(); g.restore();
     g.save(); g.shadowColor='rgba(0,0,0,.18)'; g.shadowBlur=S*.02; g.shadowOffsetY=S*.008;
     g.drawImage(src,b.x,b.y,b.w,b.h,x,y,w,h); g.restore();
   } else g.drawImage(src,b.x,b.y,b.w,b.h,x,y,w,h);
-  const f = type==='transparent' ? 'png' : $('fmt').value;
-  return new Promise(res => c.toBlob(res,'image/'+f,0.92));
+  const f=type==='transparent'?'png':$('fmt').value;
+  return new Promise(res=>c.toBlob(res,'image/'+f,0.92));
 }
 
 async function approve(){
   if(busy) return;
-  if(!cur || !cur.mask){ st('اضغط على القطعة الأول.'); return; }
-  busy = true; st('جاري التجهيز…');
+  if(!cur||!cur.mask){ st('اضغط على القطعة الأول.'); return; }
+  busy=true; st('جاري التجهيز…');
   try{
-    const {d,W,H} = cur.mask;
-    const mc = document.createElement('canvas'); mc.width=W; mc.height=H;
-    const mg = mc.getContext('2d'), mi = mg.createImageData(W,H);
-    for(let i=0;i<d.length;i++) mi.data[i*4+3] = d[i]?255:0;
+    const {d,W,H}=cur.mask;
+    const mc=document.createElement('canvas'); mc.width=W; mc.height=H;
+    const mg=mc.getContext('2d'), mi=mg.createImageData(W,H);
+    for(let i=0;i<d.length;i++) mi.data[i*4+3]=d[i]?255:0;
     mg.putImageData(mi,0,0);
-    const oc = document.createElement('canvas'); oc.width=W; oc.height=H;
-    const og = oc.getContext('2d'); og.drawImage(cur.c,0,0);
-    og.globalCompositeOperation='destination-in'; og.filter='blur(1px)'; og.drawImage(mc,0,0);
-    const blob = await compose(oc), url = URL.createObjectURL(blob);
-    const name = files[idx].name.replace(/\.[^.]+$/,'') + '-pro.' + ext();
+    const oc=document.createElement('canvas'); oc.width=W; oc.height=H;
+    const og=oc.getContext('2d'); og.drawImage(cur.c,0,0);
+    og.globalCompositeOperation='destination-in'; og.filter='blur(1.5px)'; og.drawImage(mc,0,0);
+    const blob=await compose(oc), url=URL.createObjectURL(blob);
+    const name=files[idx].name.replace(/\.[^.]+$/,'')+'-pro.'+ext();
     results.push({blob,name});
-    const it = document.createElement('div'); it.className='item';
-    it.innerHTML = `<img src="${url}"><a download="${name}" href="${url}">تحميل</a>`;
-    $('grid').appendChild(it);
-    $('zip').disabled = false;
+    const it=document.createElement('div'); it.className='item';
+    it.innerHTML=`<img src="${url}"><a download="${name}" href="${url}">تحميل</a>`;
+    $('grid').appendChild(it); $('zip').disabled=false;
   }catch(e){ console.error(e); st('❌ '+String(e&&e.message||e).slice(0,120)); busy=false; return; }
-  busy = false; show(idx+1);
+  busy=false; show(idx+1);
 }
 
 $('zip').onclick = async () => {
-  const z = new JSZip();
-  results.forEach((r,i)=>z.file(`${String(i+1).padStart(3,'0')}-${r.name}`, r.blob));
-  const a = document.createElement('a'); a.href = URL.createObjectURL(await z.generateAsync({type:'blob'})); a.download='products-pro.zip'; a.click();
+  const z=new JSZip();
+  results.forEach((r,i)=>z.file(`${String(i+1).padStart(3,'0')}-${r.name}`,r.blob));
+  const a=document.createElement('a'); a.href=URL.createObjectURL(await z.generateAsync({type:'blob'})); a.download='products-pro.zip'; a.click();
 };
 </script>
 </body>
